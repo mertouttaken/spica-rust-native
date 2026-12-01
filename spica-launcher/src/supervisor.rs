@@ -3,11 +3,12 @@ use crate::brain::BrainState;
 use crate::config::{generate_auth_token, BackupConfig, LauncherConfig};
 use crate::paper_autosave;
 use crate::preflight::JvmPlan;
+use std::borrow::Cow;
 use std::io::BufRead;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::System;
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -52,13 +53,17 @@ impl BackupPhase {
 }
 
 /// Spawns a background Tokio task that samples host CPU and RAM via `sysinfo 0.32`
-/// every 2 seconds and updates shared `BrainState`.
+/// every 2 seconds (without enumerating OS processes/disks) and updates shared `BrainState`.
 pub fn spawn_host_monitor(
     brain: Arc<Mutex<BrainState>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut sys = System::new_all();
+        let mut sys = System::new_with_specifics(
+            RefreshKind::new()
+                .with_cpu(CpuRefreshKind::new().with_cpu_usage())
+                .with_memory(MemoryRefreshKind::new().with_ram()),
+        );
         sys.refresh_cpu_usage();
         sys.refresh_memory();
 
@@ -120,7 +125,11 @@ fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
 }
 
 /// Strips ANSI CSI escape sequences (e.g. `\x1b[32m`) from Purpur log lines before exact matching.
-fn strip_ansi(input: &str) -> String {
+/// Uses a zero-allocation fast path when the line contains no ESC (`0x1b`) byte.
+fn strip_ansi(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&0x1b) {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -135,7 +144,7 @@ fn strip_ansi(input: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Validates a Purpur/Paper timestamp and optional thread name before the log level.
@@ -416,6 +425,10 @@ fn print_stats(brain: &Arc<Mutex<BrainState>>) {
         s.heap_used_mb, s.heap_max_mb
     );
     println!(
+        "  JVM GC Pauses  : Count={} | Last={:.2} ms | p95={:.2} ms | Max={:.2} ms",
+        s.gc_pause_count, s.gc_last_pause_ms, s.gc_p95_pause_ms, s.gc_max_pause_ms
+    );
+    println!(
         "  Purpur Tick    : TPS={:.2} | MSPT={:.1} ms (EWMA {:.1} ms)",
         s.tps, s.mspt, s.ewma_mspt
     );
@@ -484,6 +497,11 @@ pub async fn run_supervisor(
                 None
             }
         };
+        if let Some(gc_path) = &plan.gc_log_path {
+            if let Some(parent) = gc_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
         let mut command = Command::new(&plan.java_bin);
         command.args(&plan.args);
         if cfg.proxy.enabled {
@@ -617,11 +635,18 @@ pub async fn run_supervisor(
                                     .into_inner()
                                     .record_backup(outcome.duration_ms, outcome.size_bytes),
                             }
+                            let mode_label = if outcome.is_incremental {
+                                "artimli"
+                            } else {
+                                "tam"
+                            };
                             println!(
-                                "[SpicaBackup] Tamamlandi: {} ({:.2} MB | {} dosya | {} ms | dunyalar={:?} | silinen eski={})",
+                                "[SpicaBackup] Tamamlandi ({}): {} ({:.2} MB | {} dosya, {} degismeyen atlandi | {} ms | dunyalar={:?} | silinen eski={})",
+                                mode_label,
                                 outcome.archive_path.display(),
                                 size_mb,
                                 outcome.files_archived,
+                                outcome.files_skipped_unchanged,
                                 outcome.duration_ms,
                                 outcome.worlds_included,
                                 outcome.rotated_deleted

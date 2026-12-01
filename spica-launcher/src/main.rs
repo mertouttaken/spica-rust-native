@@ -1,6 +1,8 @@
 mod backup;
 mod brain;
 mod config;
+mod config_audit;
+mod gc_log;
 mod ipc;
 mod metrics_http;
 mod minecraft_proxy;
@@ -10,7 +12,11 @@ mod supervisor;
 
 use crate::brain::BrainState;
 use crate::config::{generate_auth_token, LauncherConfig};
-use crate::preflight::{build_jvm_plan, detect_hardware, validate_environment, write_tuning_guide};
+use crate::config_audit::AuditProfile;
+use crate::preflight::{
+    build_jvm_plan_with_java_version, detect_hardware, detect_java_major_version,
+    validate_environment, write_tuning_guide,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -24,6 +30,8 @@ struct CliOptions {
     init: bool,
     dry_run: bool,
     tune: bool,
+    profile: AuditProfile,
+    restore: Option<(PathBuf, PathBuf)>,
     help: bool,
     version: bool,
     config_path: PathBuf,
@@ -35,6 +43,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
         init: false,
         dry_run: false,
         tune: false,
+        profile: AuditProfile::Skyblock,
+        restore: None,
         help: false,
         version: false,
         config_path: PathBuf::from("spica-launcher.toml"),
@@ -49,6 +59,21 @@ fn parse_cli_args() -> Result<CliOptions, String> {
             "--tune" => opts.tune = true,
             "--help" | "-h" => opts.help = true,
             "--version" | "-V" => opts.version = true,
+            "--profile" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "HATA: '--profile' parametresi icin profil adi gerekli (skyblock | smp).".to_string())?;
+                opts.profile = AuditProfile::from_str(&val)?;
+            }
+            "--restore" => {
+                let archive = args
+                    .next()
+                    .ok_or_else(|| "HATA: '--restore <arsiv> <hedef_dizin>' icin arsiv yolu gerekli.".to_string())?;
+                let dest = args
+                    .next()
+                    .ok_or_else(|| "HATA: '--restore <arsiv> <hedef_dizin>' icin hedef dizin gerekli.".to_string())?;
+                opts.restore = Some((PathBuf::from(archive), PathBuf::from(dest)));
+            }
             "--config" => {
                 let val = args
                     .next()
@@ -74,27 +99,29 @@ fn parse_cli_args() -> Result<CliOptions, String> {
 }
 
 fn print_usage() {
-    println!("SpicaRustNative Launcher v{} (Purpur 1.21.4 Core + Rust Brain)", VERSION);
+    println!("SpicaRustNative Launcher v{} (Purpur/Leaf 1.21.4 Core + Rust Brain)", VERSION);
     println!();
     println!("Kullanim:");
     println!("  spica-launcher [SECENEKLER]");
     println!();
     println!("Secenekler:");
-    println!("  --init            Varsayilan spica-launcher.toml dosyasini olusturur ve cikar");
-    println!("  --dry-run         Donanim ve uretilen JVM komutunu gosterir, Java baslatmaz");
-    println!("  --tune            Donanima uygun guvenli spica-purpur-tuning.txt rehberi uretir");
-    println!("  --config <yol>    Yapilandirma TOML dosya yolu (varsayilan: spica-launcher.toml)");
-    println!("  --jar <yol>       Yapilandirmadaki Purpur JAR yolunu gecici olarak degistirir");
-    println!("  -V, --version     Surum bilgisini yazdirir");
-    println!("  -h, --help        Bu yardim mesajini yazdirir");
+    println!("  --init                     Varsayilan spica-launcher.toml dosyasini olusturur ve cikar");
+    println!("  --dry-run                  Donanim ve uretilen JVM komutunu gosterir, Java baslatmaz");
+    println!("  --tune                     Mevcut sunucu config'lerini salt-okunur denetler ve rehber uretir");
+    println!("  --profile <skyblock|smp>   --tune denetim profili (varsayilan: skyblock)");
+    println!("  --restore <arsiv> <hedef>  Tam veya artimli .tar.zst/.tar.gz yedegini hedef dizine acar");
+    println!("  --config <yol>             Yapilandirma TOML dosya yolu (varsayilan: spica-launcher.toml)");
+    println!("  --jar <yol>                Yapilandirmadaki sunucu JAR yolunu gecici olarak degistirir");
+    println!("  -V, --version              Surum bilgisini yazdirir");
+    println!("  -h, --help                 Bu yardim mesajini yazdirir");
     println!();
     println!("Calisma Sirasinda Dahili Konsol Komutlari:");
-    println!("  :brain            Canli Rust Brain durumu, EWMA MSPT ve aktif direktif");
-    println!("  :stats            Host CPU/RAM, JVM Heap, TPS ve varlik ozeti");
-    println!("  :backup           Purpur kayit noktasi sonrasi dunya snapshot'ini arsivler");
-    println!("  :restart          Purpur'u temiz durdurur ve yeniden baslatir");
-    println!("  :stop             Purpur'u durdurur ve launcher'dan cikar");
-    println!("  :help             Dahili komut listesini gosterir");
+    println!("  :brain                     Canli Rust Brain durumu, EWMA MSPT ve aktif direktif");
+    println!("  :stats                     Host CPU/RAM, JVM Heap, GC Pauses, TPS ve varlik ozeti");
+    println!("  :backup                    Sunucu kayit noktasi sonrasi dunya snapshot'ini arsivler");
+    println!("  :restart                   Sunucuyu temiz durdurur ve yeniden baslatir");
+    println!("  :stop                      Sunucuyu durdurur ve launcher'dan cikar");
+    println!("  :help                      Dahili komut listesini gosterir");
 }
 
 fn print_banner() {
@@ -124,6 +151,23 @@ async fn main() -> ExitCode {
     if opts.version {
         println!("spica-launcher {}", VERSION);
         return ExitCode::SUCCESS;
+    }
+
+    if let Some((archive_path, dest_dir)) = opts.restore {
+        match backup::restore_backup_archive(&archive_path, &dest_dir) {
+            Ok(count) => {
+                println!(
+                    "[SpicaBackup] Geri yukleme tamamlandi: {} dosya -> {}",
+                    count,
+                    dest_dir.display()
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("[SpicaBackup] HATA: {}", err);
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     if opts.init {
@@ -178,16 +222,23 @@ async fn main() -> ExitCode {
     }
 
     let hw = detect_hardware();
+    let java_major = detect_java_major_version(&cfg.server.java_bin);
     let ipc_token = generate_auth_token();
-    let plan = build_jvm_plan(&cfg, &hw, &ipc_token);
+    let plan = build_jvm_plan_with_java_version(&cfg, &hw, &ipc_token, java_major);
 
     println!(
         "[Preflight] Donanim : {} ({}) | {} mantiksal cekirdek | {} MB toplam RAM ({} MB kullanimda)",
         hw.os, hw.arch, hw.logical_cores, hw.total_ram_mb, hw.used_ram_mb
     );
     println!(
-        "[Preflight] JVM Plan: -Xms{}M -Xmx{}M | GC={} | Native Threads={}",
-        plan.min_ram_mb, plan.max_ram_mb, plan.resolved_gc, plan.resolved_native_threads
+        "[Preflight] JVM Plan: -Xms{}M -Xmx{}M | GC={} | Java={} | Native Threads={}",
+        plan.min_ram_mb,
+        plan.max_ram_mb,
+        plan.resolved_gc,
+        java_major
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "bilinmiyor".to_string()),
+        plan.resolved_native_threads
     );
 
     if opts.dry_run {
@@ -212,8 +263,9 @@ async fn main() -> ExitCode {
     }
 
     if opts.tune {
-        match write_tuning_guide(&cfg, &hw, &plan) {
-            Ok(out_path) => {
+        match write_tuning_guide(&cfg, &hw, &plan, opts.profile) {
+            Ok((out_path, report)) => {
+                println!("{}", report.format_section());
                 println!(
                     "[Preflight] Guvenli performans rehberi olusturuldu: {}",
                     out_path.display()
@@ -309,6 +361,9 @@ async fn main() -> ExitCode {
         None
     };
 
+    let gc_mon_handle = plan.gc_log_path.clone().map(|gc_path| {
+        gc_log::spawn_gc_log_watcher(gc_path, Arc::clone(&brain), shutdown_rx.clone())
+    });
     let host_mon_handle = supervisor::spawn_host_monitor(Arc::clone(&brain), shutdown_rx);
 
     println!("[SpicaSupervisor] Hazir! Dahili komutlar: :brain | :stats | :backup | :restart | :stop | :help");
@@ -322,6 +377,9 @@ async fn main() -> ExitCode {
     let _ = tokio::time::timeout(Duration::from_secs(1), ipc_handle).await;
     if let Some(mh) = metrics_handle {
         let _ = tokio::time::timeout(Duration::from_secs(1), mh).await;
+    }
+    if let Some(gh) = gc_mon_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(1), gh).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(1), host_mon_handle).await;
 

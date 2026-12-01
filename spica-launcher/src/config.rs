@@ -77,6 +77,8 @@ pub struct ServerConfig {
     pub min_ram_mb: u64,
     pub max_ram_mb: u64,
     pub gc_mode: String,
+    pub enable_gc_log: bool,
+    pub enable_simd_vector: bool,
     pub auto_restart: bool,
     pub max_restarts: u32,
     pub accept_eula: bool,
@@ -92,6 +94,8 @@ impl Default for ServerConfig {
             min_ram_mb: 0,
             max_ram_mb: 0,
             gc_mode: "auto".to_string(),
+            enable_gc_log: true,
+            enable_simd_vector: false,
             auto_restart: true,
             max_restarts: 5,
             accept_eula: false,
@@ -159,7 +163,11 @@ pub struct BackupConfig {
     pub backup_dir: String,
     pub worlds: Vec<String>,
     pub require_all_worlds: bool,
+    pub compression: String,
     pub compression_level: u32,
+    pub incremental: bool,
+    pub full_backup_every: usize,
+    pub low_priority: bool,
     pub flush_wait_ms: u64,
     pub snapshot_command: Vec<String>,
     pub incremental_autosave: bool,
@@ -178,7 +186,11 @@ impl Default for BackupConfig {
                 "world_the_end".to_string(),
             ],
             require_all_worlds: true,
+            compression: "zstd".to_string(),
             compression_level: 3,
+            incremental: false,
+            full_backup_every: 6,
+            low_priority: true,
             flush_wait_ms: 15_000,
             snapshot_command: Vec::new(),
             incremental_autosave: false,
@@ -271,7 +283,17 @@ impl LauncherConfig {
 
         self.backup.interval_minutes = self.backup.interval_minutes.max(1);
         self.backup.keep_last = self.backup.keep_last.max(1);
-        self.backup.compression_level = self.backup.compression_level.clamp(1, 9);
+        let codec = self.backup.compression.trim().to_ascii_lowercase();
+        self.backup.compression = match codec.as_str() {
+            "gzip" | "gz" => "gzip".to_string(),
+            _ => "zstd".to_string(),
+        };
+        self.backup.compression_level = if self.backup.compression == "gzip" {
+            self.backup.compression_level.clamp(1, 9)
+        } else {
+            self.backup.compression_level.clamp(1, 19)
+        };
+        self.backup.full_backup_every = self.backup.full_backup_every.max(1);
         self.backup.flush_wait_ms = self.backup.flush_wait_ms.clamp(500, 300_000);
         if self.backup.backup_dir.trim().is_empty() {
             self.backup.backup_dir = "backups".to_string();

@@ -1,5 +1,8 @@
-use crate::brain::{BrainSnapshot, BrainState, TelemetrySample};
+use crate::brain::{BrainSnapshot, BrainState, GcPauseSample, TelemetrySample};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::Serialize;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,12 +14,76 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_REQ_BYTES: usize = 4096;
 const MAX_CONCURRENT_HTTP_CONNS: usize = 32;
+const CACHE_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct HistoryResponse<'a> {
     snapshot: &'a BrainSnapshot,
     history: &'a [TelemetrySample],
+    gc_history: &'a [GcPauseSample],
+}
+
+/// Pre-rendered immutable HTTP response payloads shared lock-free across all HTTP connections.
+struct CachedHttpPayloads {
+    status_json: String,
+    history_json: String,
+    prometheus_text: String,
+}
+
+/// Pre-compressed static dashboard assets computed once at metrics server startup.
+struct DashboardAssets {
+    etag: String,
+    gzip_bytes: Vec<u8>,
+}
+
+impl DashboardAssets {
+    fn build() -> Self {
+        // Deterministic 64-bit FNV-1a ETag for DASHBOARD_HTML
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &b in DASHBOARD_HTML.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let etag = format!("\"spica-dash-{:016x}\"", hash);
+
+        let mut encoder = GzEncoder::new(Vec::with_capacity(DASHBOARD_HTML.len() / 3), Compression::fast());
+        let gzip_bytes = if encoder.write_all(DASHBOARD_HTML.as_bytes()).is_ok() {
+            encoder.finish().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        Self { etag, gzip_bytes }
+    }
+}
+
+fn build_cached_payloads(brain: &Arc<Mutex<BrainState>>) -> CachedHttpPayloads {
+    let (snapshot, history, gc_history) = match brain.lock() {
+        Ok(guard) => (
+            guard.snapshot(),
+            guard.history_snapshot(),
+            guard.gc_history_snapshot(),
+        ),
+        Err(poisoned) => {
+            let guard = poisoned.into_inner();
+            (
+                guard.snapshot(),
+                guard.history_snapshot(),
+                guard.gc_history_snapshot(),
+            )
+        }
+    };
+    let status_json = serde_json::to_string_pretty(&snapshot)
+        .unwrap_or_else(|_| "{\"error\":\"serialization_failed\"}".to_string());
+    let history_json = render_history_json_with_gc(&snapshot, &history, &gc_history);
+    let prometheus_text = render_prometheus_metrics(&snapshot);
+    CachedHttpPayloads {
+        status_json,
+        history_json,
+        prometheus_text,
+    }
 }
 
 /// Binds the lightweight HTTP/1.1 metrics & status server on `127.0.0.1:<port>`.
@@ -34,6 +101,30 @@ pub async fn start_metrics_server(
     })?;
 
     let conn_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+    let dashboard_assets = Arc::new(DashboardAssets::build());
+    let initial_payloads = Arc::new(build_cached_payloads(&brain));
+    let (cache_tx, cache_rx) = watch::channel(initial_payloads);
+
+    // Single lightweight background refresher: HTTP handlers never contend on BrainState mutex.
+    let refresher_brain = Arc::clone(&brain);
+    let mut refresher_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(CACHE_REFRESH_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = refresher_shutdown.changed() => {
+                    if *refresher_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let next = Arc::new(build_cached_payloads(&refresher_brain));
+                    cache_tx.send_replace(next);
+                }
+            }
+        }
+    });
 
     let handle = tokio::spawn(async move {
         loop {
@@ -50,10 +141,11 @@ pub async fn start_metrics_server(
                                 drop(stream);
                                 continue;
                             };
-                            let brain_clone = Arc::clone(&brain);
+                            let rx = cache_rx.clone();
+                            let assets = Arc::clone(&dashboard_assets);
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                handle_http_connection(stream, brain_clone).await;
+                                handle_http_connection(stream, rx, assets).await;
                             });
                         }
                         Err(err) => {
@@ -69,7 +161,35 @@ pub async fn start_metrics_server(
     Ok(handle)
 }
 
-async fn handle_http_connection(mut stream: TcpStream, brain: Arc<Mutex<BrainState>>) {
+fn parse_request_headers(req_text: &str) -> (bool, Option<&str>) {
+    let mut accepts_gzip = false;
+    let mut if_none_match = None;
+    for line in req_text.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let val = val.trim();
+            if name.eq_ignore_ascii_case("accept-encoding") {
+                if val
+                    .split(',')
+                    .any(|enc| enc.trim().split(';').next().unwrap_or("").eq_ignore_ascii_case("gzip"))
+                {
+                    accepts_gzip = true;
+                }
+            } else if name.eq_ignore_ascii_case("if-none-match") {
+                if_none_match = Some(val);
+            }
+        }
+    }
+    (accepts_gzip, if_none_match)
+}
+
+async fn handle_http_connection(
+    mut stream: TcpStream,
+    cache_rx: watch::Receiver<Arc<CachedHttpPayloads>>,
+    dashboard_assets: Arc<DashboardAssets>,
+) {
     // Y8: Loop until full HTTP headers (\r\n\r\n) arrive within MAX_HTTP_REQ_BYTES & HTTP_READ_TIMEOUT
     let mut req_buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
@@ -103,8 +223,10 @@ async fn handle_http_connection(mut stream: TcpStream, brain: Arc<Mutex<BrainSta
                 &mut stream,
                 "413 Payload Too Large",
                 "text/plain; charset=utf-8",
-                "HTTP request header exceeds 4096 bytes.\n",
+                b"HTTP request header exceeds 4096 bytes.\n",
                 false,
+                None,
+                None,
             )
             .await;
             return;
@@ -122,8 +244,10 @@ async fn handle_http_connection(mut stream: TcpStream, brain: Arc<Mutex<BrainSta
             &mut stream,
             "400 Bad Request",
             "text/plain; charset=utf-8",
-            "Malformed HTTP request line.\n",
+            b"Malformed HTTP request line.\n",
             false,
+            None,
+            None,
         )
         .await;
         return;
@@ -135,72 +259,84 @@ async fn handle_http_connection(mut stream: TcpStream, brain: Arc<Mutex<BrainSta
             &mut stream,
             "405 Method Not Allowed",
             "text/plain; charset=utf-8",
-            "Only GET is supported.\n",
+            b"Only GET is supported.\n",
             false,
+            None,
+            None,
         )
         .await;
         return;
     }
 
     let head_only = method == "HEAD";
+    let (accepts_gzip, if_none_match) = parse_request_headers(&req_text);
 
     match path {
         "/" | "/dashboard" => {
-            let _ = write_http_response(
-                &mut stream,
-                "200 OK",
-                "text/html; charset=utf-8",
-                DASHBOARD_HTML,
-                head_only,
-            )
-            .await;
+            if if_none_match.is_some_and(|tag| tag == dashboard_assets.etag || tag == "*") {
+                let _ = write_not_modified(&mut stream, &dashboard_assets.etag).await;
+                return;
+            }
+            if accepts_gzip && !dashboard_assets.gzip_bytes.is_empty() {
+                let _ = write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &dashboard_assets.gzip_bytes,
+                    head_only,
+                    Some("gzip"),
+                    Some(&dashboard_assets.etag),
+                )
+                .await;
+            } else {
+                let _ = write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    DASHBOARD_HTML.as_bytes(),
+                    head_only,
+                    None,
+                    Some(&dashboard_assets.etag),
+                )
+                .await;
+            }
         }
         "/history" => {
-            let (snapshot, history) = match brain.lock() {
-                Ok(guard) => (guard.snapshot(), guard.history_snapshot()),
-                Err(poisoned) => {
-                    let guard = poisoned.into_inner();
-                    (guard.snapshot(), guard.history_snapshot())
-                }
-            };
-            let body = render_history_json(&snapshot, &history);
+            let cached = Arc::clone(&*cache_rx.borrow());
             let _ = write_http_response(
                 &mut stream,
                 "200 OK",
                 "application/json",
-                &body,
+                cached.history_json.as_bytes(),
                 head_only,
+                None,
+                None,
             )
             .await;
         }
         "/status" => {
-            let snapshot = match brain.lock() {
-                Ok(guard) => guard.snapshot(),
-                Err(poisoned) => poisoned.into_inner().snapshot(),
-            };
-            let body = serde_json::to_string_pretty(&snapshot)
-                .unwrap_or_else(|_| "{\"error\":\"serialization_failed\"}".to_string());
+            let cached = Arc::clone(&*cache_rx.borrow());
             let _ = write_http_response(
                 &mut stream,
                 "200 OK",
                 "application/json; charset=utf-8",
-                &body,
+                cached.status_json.as_bytes(),
                 head_only,
+                None,
+                None,
             )
             .await;
         }
         "/metrics" => {
-            let snapshot = match brain.lock() {
-                Ok(guard) => guard.snapshot(),
-                Err(poisoned) => poisoned.into_inner().snapshot(),
-            };
-            let body = render_prometheus_metrics(&snapshot);
+            let cached = Arc::clone(&*cache_rx.borrow());
             let _ = write_http_response(
                 &mut stream,
                 "200 OK",
                 "text/plain; version=0.0.4; charset=utf-8",
-                &body,
+                cached.prometheus_text.as_bytes(),
                 head_only,
+                None,
+                None,
             )
             .await;
         }
@@ -209,11 +345,36 @@ async fn handle_http_connection(mut stream: TcpStream, brain: Arc<Mutex<BrainSta
                 &mut stream,
                 "404 Not Found",
                 "text/plain; charset=utf-8",
-                "Spica Launcher Metrics HTTP\nEndpoints:\n  GET /\n  GET /dashboard\n  GET /history\n  GET /status\n  GET /metrics\n",
+                b"Spica Launcher Metrics HTTP\nEndpoints:\n  GET /\n  GET /dashboard\n  GET /history\n  GET /status\n  GET /metrics\n",
                 head_only,
+                None,
+                None,
             )
             .await;
         }
+    }
+}
+
+async fn write_not_modified(stream: &mut TcpStream, etag: &str) -> tokio::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 304 Not Modified\r\n\
+         ETag: {}\r\n\
+         Cache-Control: no-cache\r\n\
+         Connection: close\r\n\
+         \r\n",
+        etag
+    );
+    match tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(tokio::io::Error::new(
+            tokio::io::ErrorKind::TimedOut,
+            "HTTP write timeout",
+        )),
     }
 }
 
@@ -221,24 +382,36 @@ async fn write_http_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
-    body: &str,
+    body: &[u8],
     head_only: bool,
+    content_encoding: Option<&str>,
+    etag: Option<&str>,
 ) -> tokio::io::Result<()> {
-    let header = format!(
+    let mut header = format!(
         "HTTP/1.1 {}\r\n\
          Content-Type: {}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
-         Connection: close\r\n\
-         \r\n",
+         Content-Length: {}\r\n",
         status,
         content_type,
         body.len()
     );
+    if let Some(enc) = content_encoding {
+        header.push_str("Content-Encoding: ");
+        header.push_str(enc);
+        header.push_str("\r\nVary: Accept-Encoding\r\n");
+    }
+    if let Some(tag) = etag {
+        header.push_str("ETag: ");
+        header.push_str(tag);
+        header.push_str("\r\nCache-Control: no-cache\r\n");
+    } else {
+        header.push_str("Cache-Control: no-store\r\n");
+    }
+    header.push_str("Connection: close\r\n\r\n");
     match tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
         stream.write_all(header.as_bytes()).await?;
         if !head_only {
-            stream.write_all(body.as_bytes()).await?;
+            stream.write_all(body).await?;
         }
         stream.flush().await
     })
@@ -254,7 +427,20 @@ async fn write_http_response(
 
 /// Serializes the combined live `BrainSnapshot` and 120-second `TelemetrySample` history for `/history`.
 pub fn render_history_json(snapshot: &BrainSnapshot, history: &[TelemetrySample]) -> String {
-    let payload = HistoryResponse { snapshot, history };
+    render_history_json_with_gc(snapshot, history, &[])
+}
+
+/// Serializes `/history` including live JVM `-Xlog:gc` pause samples.
+pub fn render_history_json_with_gc(
+    snapshot: &BrainSnapshot,
+    history: &[TelemetrySample],
+    gc_history: &[GcPauseSample],
+) -> String {
+    let payload = HistoryResponse {
+        snapshot,
+        history,
+        gc_history,
+    };
     serde_json::to_string(&payload)
         .unwrap_or_else(|_| "{\"error\":\"serialization_failed\"}".to_string())
 }
@@ -340,7 +526,22 @@ pub fn render_prometheus_metrics(s: &BrainSnapshot) -> String {
          spica_last_backup_duration_ms {}\n\
          # HELP spica_last_backup_size_mb Compressed size of the most recent Rust world backup in megabytes.\n\
          # TYPE spica_last_backup_size_mb gauge\n\
-         spica_last_backup_size_mb {:.2}\n",
+         spica_last_backup_size_mb {:.2}\n\
+         # HELP spica_gc_pauses_total Cumulative JVM GC pauses observed from -Xlog:gc.\n\
+         # TYPE spica_gc_pauses_total counter\n\
+         spica_gc_pauses_total {}\n\
+         # HELP spica_gc_last_pause_ms Duration of the most recent JVM GC pause in milliseconds.\n\
+         # TYPE spica_gc_last_pause_ms gauge\n\
+         spica_gc_last_pause_ms {:.2}\n\
+         # HELP spica_gc_p95_pause_ms Rolling p95 JVM GC pause duration in milliseconds.\n\
+         # TYPE spica_gc_p95_pause_ms gauge\n\
+         spica_gc_p95_pause_ms {:.2}\n\
+         # HELP spica_gc_max_pause_ms Maximum JVM GC pause observed in milliseconds.\n\
+         # TYPE spica_gc_max_pause_ms gauge\n\
+         spica_gc_max_pause_ms {:.2}\n\
+         # HELP spica_gc_pause_time_ms_total Cumulative JVM GC pause time in milliseconds.\n\
+         # TYPE spica_gc_pause_time_ms_total counter\n\
+         spica_gc_pause_time_ms_total {:.2}\n",
         s.mspt,
         s.ewma_mspt,
         s.tps,
@@ -367,6 +568,11 @@ pub fn render_prometheus_metrics(s: &BrainSnapshot) -> String {
         s.backups_completed,
         s.last_backup_duration_ms,
         s.last_backup_size_mb,
+        s.gc_pause_count,
+        s.gc_last_pause_ms,
+        s.gc_p95_pause_ms,
+        s.gc_max_pause_ms,
+        s.gc_total_pause_ms,
     )
 }
 
@@ -493,5 +699,46 @@ mod tests {
         assert_eq!(hist_arr[0]["entities"], 250);
         assert_eq!(hist_arr[0]["farmThrottled"], 12);
         assert_eq!(hist_arr[0]["villagersThrottled"], 6);
+        assert!(parsed.get("gcHistory").is_some(), "Missing gcHistory key");
+    }
+
+    #[test]
+    fn dashboard_assets_builds_valid_etag_and_smaller_gzip() {
+        let assets = DashboardAssets::build();
+        assert!(assets.etag.starts_with("\"spica-dash-"));
+        assert!(!assets.gzip_bytes.is_empty());
+        assert!(
+            assets.gzip_bytes.len() < DASHBOARD_HTML.len(),
+            "Pre-compressed gzip dashboard should be smaller than raw HTML"
+        );
+    }
+
+    #[test]
+    fn gc_pause_metrics_appear_in_prometheus_and_pluginless_heap() {
+        let mut brain = BrainState::new(BrainConfig::default(), 4096, 16384);
+        brain.record_gc_pause(&crate::gc_log::GcPauseEvent {
+            uptime_secs: 10.5,
+            pause_ms: 12.4,
+            cause: "Pause Young".to_string(),
+            heap_after_mb: Some(720),
+            heap_max_mb: Some(4096),
+        });
+        brain.record_gc_pause(&crate::gc_log::GcPauseEvent {
+            uptime_secs: 20.5,
+            pause_ms: 54.8,
+            cause: "Pause Full".to_string(),
+            heap_after_mb: Some(512),
+            heap_max_mb: Some(4096),
+        });
+        let snap = brain.snapshot();
+        assert_eq!(snap.heap_used_mb, 512);
+        assert_eq!(snap.heap_max_mb, 4096);
+        assert_eq!(snap.gc_pause_count, 2);
+        assert!((snap.gc_max_pause_ms - 54.8).abs() < 1e-6);
+
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("spica_gc_pauses_total 2"));
+        assert!(prom.contains("spica_gc_max_pause_ms 54.80"));
+        assert!(prom.contains("spica_gc_p95_pause_ms "));
     }
 }

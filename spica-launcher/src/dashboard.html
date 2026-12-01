@@ -804,10 +804,10 @@
         </div>
       </article>
 
-      <!-- 5. JVM Heap -->
+      <!-- 5. JVM Heap & Live GC -->
       <article class="card">
         <div class="card-head">
-          <span class="card-title">JVM Heap</span>
+          <span class="card-title">JVM Heap &amp; GC</span>
           <span class="card-tag" id="heapPctTag">0.0%</span>
         </div>
         <div class="kpi-primary">
@@ -821,6 +821,16 @@
           </div>
           <div class="progress-track">
             <div class="progress-fill" id="heapBar"></div>
+          </div>
+        </div>
+        <div class="sub-badge-row">
+          <div class="sub-badge">
+            <span class="sub-badge-key">GC Pauses</span>
+            <span class="sub-badge-val" id="kpiGcCount" style="color:#818cf8;">0</span>
+          </div>
+          <div class="sub-badge">
+            <span class="sub-badge-key">p95 / Max</span>
+            <span class="sub-badge-val" id="kpiGcP95Max" style="color:#22d3ee;">0.0 / 0.0ms</span>
           </div>
         </div>
       </article>
@@ -891,6 +901,30 @@
       </div>
     </section>
 
+    <!-- Live Plugin-less JVM GC Pause Chart (-Xlog:gc) -->
+    <section class="chart-card" aria-label="JVM GC Pause Timeline">
+      <div class="chart-header">
+        <div class="chart-title-wrap">
+          <span class="chart-title">Live JVM GC Pause Timeline (-Xlog:gc · Plugin-less)</span>
+          <span class="chart-sub" id="gcChartInfo">0 pauses captured · last 120 pauses</span>
+        </div>
+        <div class="legend">
+          <span class="legend-item">
+            <span class="legend-swatch" style="background:#10b981;"></span>&lt; 25ms
+          </span>
+          <span class="legend-item">
+            <span class="legend-swatch" style="background:#f59e0b;"></span>25–50ms
+          </span>
+          <span class="legend-item">
+            <span class="legend-swatch" style="background:#ef4444;"></span>&ge; 50ms (Tick Spike)
+          </span>
+        </div>
+      </div>
+      <div class="canvas-wrap" id="gcCanvasWrap" style="height:170px;">
+        <canvas id="gcChart"></canvas>
+      </div>
+    </section>
+
     <!-- Footer -->
     <footer class="footer">
       <span>SpicaRustNative Embedded Dashboard &middot; Zero-Dependency Offline Build</span>
@@ -953,6 +987,11 @@
         heapPctTag: $("heapPctTag"),
         heapDetailText: $("heapDetailText"),
         heapBar: $("heapBar"),
+        kpiGcCount: $("kpiGcCount"),
+        kpiGcP95Max: $("kpiGcP95Max"),
+        gcChartInfo: $("gcChartInfo"),
+        gcCanvasWrap: $("gcCanvasWrap"),
+        gcCanvas: $("gcChart"),
         hostCpuTag: $("hostCpuTag"),
         hostCpuText: $("hostCpuText"),
         hostCpuBar: $("hostCpuBar"),
@@ -969,6 +1008,7 @@
       };
 
       let latestHistory = [];
+      let latestGcHistory = [];
       let hoverIndex = -1;
       let isFetching = false;
 
@@ -1027,6 +1067,7 @@
         const snap = (data && data.snapshot) ? data.snapshot : {};
         const dir = snap.directive || {};
         latestHistory = Array.isArray(data && data.history) ? data.history : [];
+        latestGcHistory = Array.isArray(data && data.gcHistory) ? data.gcHistory : [];
 
         // Brand subtitle
         const serverName = snap.serverName || "";
@@ -1137,6 +1178,15 @@
         els.heapDetailText.textContent = heapFree.toLocaleString() + " MB free";
         setBar(els.heapBar, heapPct, heapPct >= 88 ? "#ef4444" : heapPct >= 75 ? "#f59e0b" : "#22d3ee");
 
+        const gcCount = Math.round(num(snap.gcPauseCount, 0));
+        const gcP95 = num(snap.gcP95PauseMs, 0);
+        const gcMax = num(snap.gcMaxPauseMs, 0);
+        const gcLast = num(snap.gcLastPauseMs, 0);
+        els.kpiGcCount.textContent = gcCount.toLocaleString();
+        els.kpiGcP95Max.textContent = gcP95.toFixed(1) + " / " + gcMax.toFixed(1) + "ms";
+        els.kpiGcP95Max.style.color = gcP95 >= 50 ? "#ef4444" : gcP95 >= 25 ? "#f59e0b" : "#10b981";
+        els.gcChartInfo.textContent = gcCount.toLocaleString() + " pauses captured · last=" + gcLast.toFixed(2) + "ms · p95=" + gcP95.toFixed(2) + "ms · max=" + gcMax.toFixed(2) + "ms";
+
         // 6. Host CPU & RAM
         const hostCpu = clamp(num(snap.hostCpuPct, 0), 0, 100);
         const ramUsed = Math.round(num(snap.hostRamUsedMb, 0));
@@ -1163,6 +1213,85 @@
           els.tooltip.style.display = "none";
         }
         drawChart();
+        drawGcChart();
+      }
+
+      function drawGcChart() {
+        const canvas = els.gcCanvas;
+        const wrap = els.gcCanvasWrap;
+        if (!canvas || !wrap) return;
+        const rect = wrap.getBoundingClientRect();
+        const width = Math.max(200, Math.floor(rect.width));
+        const height = Math.max(120, Math.floor(rect.height));
+        const dpr = Math.min(window.devicePixelRatio || 1, 3);
+        if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
+          canvas.width = Math.floor(width * dpr);
+          canvas.height = Math.floor(height * dpr);
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, width, height);
+
+        const pad = { top: 14, right: 16, bottom: 22, left: 48 };
+        const plotW = width - pad.left - pad.right;
+        const plotH = height - pad.top - pad.bottom;
+
+        let peak = 55;
+        for (let i = 0; i < latestGcHistory.length; i++) {
+          const p = num(latestGcHistory[i].pauseMs, 0);
+          if (p > peak) peak = p;
+        }
+        const yMax = Math.max(60, Math.ceil((peak * 1.15) / 10) * 10);
+        const yForMs = (ms) => pad.top + plotH - (clamp(ms, 0, yMax) / yMax) * plotH;
+
+        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+        ctx.textBaseline = "middle";
+        for (let i = 0; i <= 4; i++) {
+          const frac = i / 4;
+          const y = pad.top + plotH * (1 - frac);
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.1)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(pad.left, y);
+          ctx.lineTo(pad.left + plotW, y);
+          ctx.stroke();
+          ctx.fillStyle = "#64748b";
+          ctx.textAlign = "right";
+          ctx.fillText(Math.round(yMax * frac) + "ms", pad.left - 8, y);
+        }
+
+        const y50 = yForMs(50);
+        ctx.save();
+        ctx.strokeStyle = "rgba(244, 63, 94, 0.7)";
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y50);
+        ctx.lineTo(pad.left + plotW, y50);
+        ctx.stroke();
+        ctx.restore();
+
+        if (latestGcHistory.length === 0) {
+          ctx.fillStyle = "#94a3b8";
+          ctx.textAlign = "center";
+          ctx.fillText("Waiting for JVM -Xlog:gc pause events (logs/spica-gc.log)...", pad.left + plotW / 2, pad.top + plotH / 2);
+          ctx.restore();
+          return;
+        }
+
+        const slots = Math.max(latestGcHistory.length, 60);
+        const barW = Math.max(2, (plotW / slots) - 1.5);
+        const offset = slots - latestGcHistory.length;
+        for (let i = 0; i < latestGcHistory.length; i++) {
+          const ms = num(latestGcHistory[i].pauseMs, 0);
+          const x = pad.left + ((offset + i) / slots) * plotW;
+          const y = yForMs(ms);
+          const h = Math.max(2, (pad.top + plotH) - y);
+          ctx.fillStyle = ms >= 50 ? "#ef4444" : ms >= 25 ? "#f59e0b" : "#10b981";
+          ctx.fillRect(x, y, barW, h);
+        }
+        ctx.restore();
       }
 
       // HiDPI Canvas Renderer
@@ -1471,6 +1600,7 @@
 
       window.addEventListener("resize", function () {
         drawChart();
+        drawGcChart();
       });
 
       async function refresh() {

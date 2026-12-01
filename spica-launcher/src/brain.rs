@@ -1,4 +1,5 @@
 use crate::config::BrainConfig;
+use crate::gc_log::GcPauseEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -180,6 +181,20 @@ pub struct BrainSnapshot {
     pub backups_completed: u64,
     pub last_backup_duration_ms: u64,
     pub last_backup_size_mb: f64,
+    pub gc_pause_count: u64,
+    pub gc_last_pause_ms: f64,
+    pub gc_p95_pause_ms: f64,
+    pub gc_max_pause_ms: f64,
+    pub gc_total_pause_ms: f64,
+}
+
+/// Single JVM GC pause sample parsed from `-Xlog:gc` (works without any Bukkit plugin).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GcPauseSample {
+    pub uptime_secs: f64,
+    pub pause_ms: f64,
+    pub cause: String,
 }
 
 /// Single historical telemetry sample kept in the 120-second ring buffer.
@@ -233,6 +248,10 @@ pub struct BrainState {
     pub backups_completed: u64,
     pub last_backup_duration_ms: u64,
     pub last_backup_size_mb: f64,
+    pub gc_pause_count: u64,
+    pub gc_last_pause_ms: f64,
+    pub gc_max_pause_ms: f64,
+    pub gc_total_pause_ms: f64,
 
     // Internal governor state
     started_at: Instant,
@@ -243,6 +262,7 @@ pub struct BrainState {
     next_conn_id: u64,
     active_conn_id: u64,
     history: VecDeque<TelemetrySample>,
+    gc_history: VecDeque<GcPauseSample>,
 }
 
 fn round1(value: f64) -> f64 {
@@ -351,6 +371,10 @@ impl BrainState {
             backups_completed: 0,
             last_backup_duration_ms: 0,
             last_backup_size_mb: 0.0,
+            gc_pause_count: 0,
+            gc_last_pause_ms: 0.0,
+            gc_max_pause_ms: 0.0,
+            gc_total_pause_ms: 0.0,
             started_at: Instant::now(),
             level: initial_level,
             recovery_streak: 0,
@@ -359,6 +383,7 @@ impl BrainState {
             next_conn_id: 0,
             active_conn_id: 0,
             history: VecDeque::with_capacity(HISTORY_CAPACITY),
+            gc_history: VecDeque::with_capacity(HISTORY_CAPACITY),
         }
     }
 
@@ -406,6 +431,51 @@ impl BrainState {
         self.last_backup_size_mb =
             ((size_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
         self.uptime_secs = self.started_at.elapsed().as_secs();
+    }
+
+    /// Records a JVM GC pause parsed from `-Xlog:gc` (plugin-less telemetry).
+    pub fn record_gc_pause(&mut self, ev: &GcPauseEvent) {
+        if !ev.pause_ms.is_finite() || ev.pause_ms < 0.0 {
+            return;
+        }
+        self.gc_pause_count = self.gc_pause_count.saturating_add(1);
+        self.gc_last_pause_ms = (ev.pause_ms * 100.0).round() / 100.0;
+        if ev.pause_ms > self.gc_max_pause_ms {
+            self.gc_max_pause_ms = self.gc_last_pause_ms;
+        }
+        self.gc_total_pause_ms += ev.pause_ms;
+
+        // In plugin-less mode, populate JVM heap KPI directly from GC log entries
+        if !self.connected {
+            if let Some(after_mb) = ev.heap_after_mb {
+                self.heap_used_mb = after_mb;
+            }
+            if let Some(max_mb) = ev.heap_max_mb {
+                self.heap_max_mb = max_mb;
+            }
+        }
+
+        if self.gc_history.len() >= HISTORY_CAPACITY {
+            self.gc_history.pop_front();
+        }
+        self.gc_history.push_back(GcPauseSample {
+            uptime_secs: (ev.uptime_secs * 10.0).round() / 10.0,
+            pause_ms: self.gc_last_pause_ms,
+            cause: ev.cause.clone(),
+        });
+        self.uptime_secs = self.started_at.elapsed().as_secs();
+    }
+
+    fn compute_gc_p95_ms(&self) -> f64 {
+        if self.gc_history.is_empty() {
+            return 0.0;
+        }
+        let mut vals: Vec<f64> = self.gc_history.iter().map(|s| s.pause_ms).collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((vals.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(vals.len() - 1);
+        vals[idx]
     }
 
     /// Returns true if `conn_id` is currently the active authenticated IPC session.
@@ -511,6 +581,11 @@ impl BrainState {
         self.history.iter().cloned().collect()
     }
 
+    /// Returns a chronological snapshot of up to the last 120 JVM GC pause events.
+    pub fn gc_history_snapshot(&self) -> Vec<GcPauseSample> {
+        self.gc_history.iter().cloned().collect()
+    }
+
     /// Produces a fresh serializable snapshot of all Brain & Host metrics.
     pub fn snapshot(&self) -> BrainSnapshot {
         BrainSnapshot {
@@ -544,6 +619,11 @@ impl BrainState {
             backups_completed: self.backups_completed,
             last_backup_duration_ms: self.last_backup_duration_ms,
             last_backup_size_mb: self.last_backup_size_mb,
+            gc_pause_count: self.gc_pause_count,
+            gc_last_pause_ms: self.gc_last_pause_ms,
+            gc_p95_pause_ms: self.compute_gc_p95_ms(),
+            gc_max_pause_ms: self.gc_max_pause_ms,
+            gc_total_pause_ms: (self.gc_total_pause_ms * 100.0).round() / 100.0,
         }
     }
 }

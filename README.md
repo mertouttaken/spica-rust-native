@@ -206,16 +206,20 @@ Source builds bundle OpenSSL and require a native C toolchain and Perl. On Windo
 
 ### Launcher Supervisor Commands (Terminal)
 - `:brain` — Live Rust Brain state (`GREEN`–`EMERGENCY`), EWMA MSPT, IPC status, and active directive
-- `:stats` — Host CPU/RAM, JVM heap usage, TPS, entity count, hibernated mobs, Farm/Villager Governor, and World Backup stats
-- `:backup` — Flushes a Purpur checkpoint, then archives a filesystem snapshot as `.tar.gz`. Each world's autosave setting is retained. Requires the snapshot provider below.
+- `:stats` — Host CPU/RAM, JVM heap usage, live `-Xlog:gc` pause stats (count/last/p95/max), TPS, entity count, hibernated mobs, Farm/Villager Governor, and World Backup stats
+- `:backup` — Flushes a Purpur checkpoint, then archives a filesystem snapshot as `.tar.zst` (default) or `.tar.gz` (with optional `incremental = true` and low CPU/I/O priority). Each world's autosave setting is retained. Requires the snapshot provider below.
 - `:restart` — Gracefully stops Purpur (`stop`) and restarts cleanly
 - `:stop` — Gracefully shuts down Purpur and exits the launcher
 
+### Launcher CLI Utilities
+- `spica-launcher --tune --profile skyblock` (or `smp`) — Read-only audit of existing `server.properties`, `spigot.yml`, `config/paper-world-defaults.yml`, `pufferfish.yml`, `purpur.yml`, and `leaf_config/leaf-global.yml` plus hardware-tailored recommendations in `spica-purpur-tuning.txt`
+- `spica-launcher --restore <archive> <dest_dir>` — Reconstructs a full or incremental `.tar.zst` / `.tar.gz` backup chain into `<dest_dir>`
+
 ### Zero-JVM-Overhead Embedded Web Dashboard & HTTP Endpoints
-- `GET http://127.0.0.1:9120/` (or `/dashboard`) — **Embedded Live Web Dashboard** (offline-ready dark ops UI with 120s MSPT/EWMA/TPS canvas chart, Brain State badge, active directives, Farm/Villager/Redstone/Tracking/Backup & host CPU/RAM telemetry)
-- `GET http://127.0.0.1:9120/history` — Atomic JSON snapshot + 120-second telemetry ring buffer
-- `GET http://127.0.0.1:9120/status` — Live JSON status snapshot
-- `GET http://127.0.0.1:9120/metrics` — Prometheus exposition metrics (`spica_mspt`, `spica_ewma_mspt`, `spica_tps`, `spica_entities`, `spica_hibernated_mobs`, `spica_farm_throttled_mobs`, `spica_villagers_throttled`, `spica_tracked_pairs_hidden`, `spica_redstone_chunks_throttled`, `spica_backups_completed_total`, `spica_last_backup_duration_ms`, `spica_brain_state`, `spica_host_cpu_percent`, etc.)
+- `GET http://127.0.0.1:9120/` (or `/dashboard`) — **Embedded Live Web Dashboard** (gzip + ETag cached offline-ready dark ops UI with 120s MSPT/EWMA/TPS canvas chart, plugin-less live `-Xlog:gc` pause timeline, Brain State badge, active directives, Farm/Villager/Redstone/Tracking/Backup & host CPU/RAM telemetry)
+- `GET http://127.0.0.1:9120/history` — Lock-free cached JSON snapshot + 120-second telemetry ring buffer + live JVM GC pause history (`gcHistory`)
+- `GET http://127.0.0.1:9120/status` — Lock-free cached live JSON status snapshot
+- `GET http://127.0.0.1:9120/metrics` — Lock-free cached Prometheus exposition metrics (`spica_mspt`, `spica_ewma_mspt`, `spica_tps`, `spica_entities`, `spica_hibernated_mobs`, `spica_farm_throttled_mobs`, `spica_villagers_throttled`, `spica_tracked_pairs_hidden`, `spica_redstone_chunks_throttled`, `spica_backups_completed_total`, `spica_last_backup_duration_ms`, `spica_gc_pauses_total`, `spica_gc_last_pause_ms`, `spica_gc_p95_pause_ms`, `spica_gc_max_pause_ms`, `spica_gc_pause_time_ms_total`, `spica_brain_state`, `spica_host_cpu_percent`, etc.)
 
 ### Rust bridge mode
 
