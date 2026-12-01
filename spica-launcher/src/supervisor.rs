@@ -486,6 +486,12 @@ pub async fn run_supervisor(
         };
         let mut command = Command::new(&plan.java_bin);
         command.args(&plan.args);
+        if cfg.proxy.enabled {
+            let secret = std::env::var_os(crate::minecraft_proxy::SECRET_ENV)
+                .ok_or("Missing Minecraft proxy forwarding secret")?;
+            command.env("PAPER_VELOCITY_SECRET", secret);
+            command.env_remove(crate::minecraft_proxy::SECRET_ENV);
+        }
         if let Some(profile) = &paper_autosave {
             command.arg("--paper-dir").arg(profile.directory());
             println!("[SpicaBackup] Paper artimli kayit profili etkin (100 tick, 4 chunk/tick).");

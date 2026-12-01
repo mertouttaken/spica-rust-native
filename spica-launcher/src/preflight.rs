@@ -151,6 +151,14 @@ pub fn build_jvm_plan(cfg: &LauncherConfig, hw: &HostHardware, ipc_token: &str) 
     args.push("-jar".to_string());
     args.push(cfg.server.jar.clone());
     args.push("nogui".to_string());
+    if cfg.proxy.enabled {
+        args.extend([
+            "--host".to_string(),
+            cfg.proxy.backend().ip().to_string(),
+            "--port".to_string(),
+            cfg.proxy.backend_port.to_string(),
+        ]);
+    }
 
     JvmPlan {
         java_bin: cfg.server.java_bin.clone(),

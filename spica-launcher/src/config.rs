@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -9,6 +10,7 @@ pub struct LauncherConfig {
     pub brain: BrainConfig,
     pub native: NativeConfig,
     pub backup: BackupConfig,
+    pub proxy: ProxyConfig,
 }
 
 impl Default for LauncherConfig {
@@ -18,7 +20,51 @@ impl Default for LauncherConfig {
             brain: BrainConfig::default(),
             native: NativeConfig::default(),
             backup: BackupConfig::default(),
+            proxy: ProxyConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub enabled: bool,
+    pub listen: SocketAddr,
+    pub backend_port: u16,
+    pub compression_threshold: usize,
+    pub max_connections: usize,
+    pub movement_coalesce_ms: u64,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565),
+            backend_port: 25566,
+            compression_threshold: 256,
+            max_connections: 256,
+            movement_coalesce_ms: 0,
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn backend(&self) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.backend_port)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.listen.port() == 0 || self.backend_port == 0 || self.listen.port() == self.backend_port {
+            return Err("Proxy ve Purpur icin farkli, sifirdan buyuk portlar gerekli".into());
+        }
+        if !(1..=1_048_576).contains(&self.compression_threshold)
+            || !(1..=2048).contains(&self.max_connections)
+            || self.movement_coalesce_ms > 150
+        {
+            return Err("Gecersiz proxy esigi, baglanti limiti veya birlestirme suresi".into());
+        }
+        Ok(())
     }
 }
 

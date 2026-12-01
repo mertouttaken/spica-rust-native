@@ -37,6 +37,15 @@ jobs:
         with:
           key: windows-x64
 
+      - name: Select native Perl for bundled OpenSSL
+        shell: pwsh
+        run: |
+          $perl = 'C:\Strawberry\perl\bin\perl.exe'
+          if (-not (Test-Path -LiteralPath $perl)) { $perl = (Get-Command perl.exe -ErrorAction Stop).Source }
+          & $perl -e 'exit($^O eq q(MSWin32) ? 0 : 1)'
+          if ($LASTEXITCODE) { throw 'Bundled OpenSSL requires a native Windows Perl.' }
+          "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
+
       - name: Test Rust workspace (Windows x86_64)
         env:
           RUSTFLAGS: "-C target-cpu=x86-64-v3"

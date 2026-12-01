@@ -3,6 +3,7 @@ mod brain;
 mod config;
 mod ipc;
 mod metrics_http;
+mod minecraft_proxy;
 mod paper_autosave;
 mod preflight;
 mod supervisor;
@@ -169,6 +170,12 @@ async fn main() -> ExitCode {
         cfg.server.jar = jar_path;
         cfg.sanitize();
     }
+    if cfg.proxy.enabled {
+        if let Err(error) = cfg.proxy.validate() {
+            eprintln!("[SpicaProxy] {error}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let hw = detect_hardware();
     let ipc_token = generate_auth_token();
@@ -195,6 +202,9 @@ async fn main() -> ExitCode {
                 "[Dry-Run] Dashboard HTTP : http://{}:{} (Dashboard | /status | /metrics)",
                 "127.0.0.1", cfg.brain.metrics_port
             );
+        }
+        if cfg.proxy.enabled {
+            println!("[Dry-Run] Minecraft proxy: {} -> {}", cfg.proxy.listen, cfg.proxy.backend());
         }
         println!("[Dry-Run] Uretilen Komut :");
         println!("  {}", plan.format_command(true));
@@ -235,6 +245,21 @@ async fn main() -> ExitCode {
         hw.total_ram_mb,
     )));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let proxy_handle = if cfg.proxy.enabled {
+        match minecraft_proxy::start(cfg.proxy.clone(), shutdown_rx.clone()).await {
+            Ok(handle) => {
+                println!("[SpicaProxy] Protocol 769: {} -> {}", cfg.proxy.listen, cfg.proxy.backend());
+                Some(handle)
+            }
+            Err(error) => {
+                eprintln!("[SpicaProxy] {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
 
     let ipc_handle = match ipc::start_ipc_server(
         &cfg.brain.ipc_host,
@@ -291,6 +316,9 @@ async fn main() -> ExitCode {
     let run_result = supervisor::run_supervisor(&cfg, &plan, brain, shutdown_tx.clone()).await;
 
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = proxy_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+    }
     let _ = tokio::time::timeout(Duration::from_secs(1), ipc_handle).await;
     if let Some(mh) = metrics_handle {
         let _ = tokio::time::timeout(Duration::from_secs(1), mh).await;

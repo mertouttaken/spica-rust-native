@@ -173,6 +173,37 @@ Every push/PR to `main` and version tag (`v*`) runs [`.github/workflows/ci-relea
 
 ## Commands & Telemetry
 
+### Embedded Minecraft Proxy (Purpur 1.21.4)
+
+The launcher can accept Minecraft Java 1.21.4 (Protocol 769) on port `25565` and forward authenticated sessions to its Purpur child at `127.0.0.1:25566`. The Rust listener verifies each login with Mojang, handles AES/CFB8 and zlib on the player connection, and sends the verified UUID, name, profile properties and IP to Purpur using Velocity modern forwarding. Large compression and decompression jobs run in a bounded blocking pool.
+
+Enable the proxy in `spica-launcher.toml`. The default listener is local. Set `listen` to your game interface or `0.0.0.0:25565` when you intend to accept remote connections.
+
+```toml
+[proxy]
+enabled = true
+listen = "127.0.0.1:25565"
+backend_port = 25566
+compression_threshold = 256
+max_connections = 256
+movement_coalesce_ms = 0
+```
+
+Set `SPICA_PROXY_FORWARDING_SECRET` in the launcher's environment to a fresh random secret of at least 32 visible ASCII characters. The launcher supplies it to the child as `PAPER_VELOCITY_SECRET` and forces the child bind address and port. Keep the equivalent loopback settings in `server.properties` for standalone starts.
+
+```properties
+server-ip=127.0.0.1
+server-port=25566
+online-mode=false
+network-compression-threshold=-1
+```
+
+In the existing `config/paper-global.yml`, set `proxies.velocity.enabled` and `proxies.velocity.online-mode` to `true`. Keep `proxies.proxy-protocol` and `settings.bungeecord` in `spigot.yml` disabled. Expose only the proxy's listener to remote players. The Rust login requires the backend to acknowledge a modern-forwarded, Mojang-authenticated identity. [PaperMC modern forwarding setup](https://docs.papermc.io/velocity/player-information-forwarding/)
+
+`movement_coalesce_ms` defaults to `0`. A value up to `150` permits merging adjacent movement packets for the same entity and format. Relative deltas are summed only when the result fits the wire representation and preserves the client's per-axis quantization. Changes in the on-ground bit, lifecycle and metadata packets, and bundle boundaries preserve ordering. The launcher forwards metadata and visibility decisions from Purpur. Vanilla Protocol 769 negotiates zlib compression. [Netty compression configuration](https://docs.papermc.io/velocity/configuration/)
+
+Source builds bundle OpenSSL and require a native C toolchain and Perl. On Windows use Strawberry Perl, with `OPENSSL_SRC_PERL` pointing to `perl.exe` if it is outside the standard installation path. Linux builds use Perl and Make. The bundled OpenSSL default provider supplies implicit rejection for the Minecraft RSA handshake. [OpenSSL EVP decryption](https://docs.openssl.org/master/man3/EVP_PKEY_decrypt/)
+
 ### Launcher Supervisor Commands (Terminal)
 - `:brain` — Live Rust Brain state (`GREEN`–`EMERGENCY`), EWMA MSPT, IPC status, and active directive
 - `:stats` — Host CPU/RAM, JVM heap usage, TPS, entity count, hibernated mobs, Farm/Villager Governor, and World Backup stats

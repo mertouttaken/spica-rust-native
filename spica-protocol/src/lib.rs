@@ -40,6 +40,12 @@ pub fn read_varint_slice(buf: &[u8]) -> io::Result<(i32, usize)> {
         let &byte = buf
             .get(num_read)
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Truncated VarInt"))?;
+        if num_read == 4 && byte & 0xf0 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "VarInt exceeds i32 width",
+            ));
+        }
         result |= ((byte & 0x7F) as u32) << (7 * num_read);
         num_read += 1;
         if (byte & 0x80) == 0 {
@@ -62,6 +68,12 @@ pub async fn read_varint_async<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resu
         }
         reader.read_exact(&mut byte_buf).await?;
         let byte = byte_buf[0];
+        if num_read == 4 && byte & 0xf0 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "VarInt exceeds i32 width",
+            ));
+        }
         result |= ((byte & 0x7F) as u32) << (7 * num_read);
         num_read += 1;
         if (byte & 0x80) == 0 {
@@ -321,7 +333,10 @@ mod tests {
 
         let mut cur = io::Cursor::new(frame);
         let res = read_packet(&mut cur, Some(16)).await;
-        assert!(res.is_err(), "Mismatched decompressed length MUST be rejected");
+        assert!(
+            res.is_err(),
+            "Mismatched decompressed length MUST be rejected"
+        );
     }
 
     #[test]

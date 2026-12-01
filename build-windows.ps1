@@ -30,6 +30,17 @@ function Assert-Tool($name, $hint) {
 Assert-Tool "cargo" "winget install Rustlang.Rustup"
 Assert-Tool "mvn"   "winget install EclipseAdoptium.Temurin.21.JDK && winget install Apache.Maven"
 
+if (-not $env:OPENSSL_SRC_PERL) {
+    $perl = 'C:\Strawberry\perl\bin\perl.exe'
+    if (-not (Test-Path -LiteralPath $perl)) {
+        Assert-Tool 'perl.exe' 'Install Strawberry Perl and put its perl/bin directory on PATH'
+        $perl = (Get-Command perl.exe).Source
+    }
+    & $perl -e 'exit($^O eq q(MSWin32) ? 0 : 1)'
+    if ($LASTEXITCODE) { throw 'Set OPENSSL_SRC_PERL to native Strawberry Perl (perl.exe).' }
+    $env:OPENSSL_SRC_PERL = $perl
+}
+
 Write-Host "`n[1/4] Rust Workspace derleniyor (spica-native .dll + spica-launcher .exe)..." -ForegroundColor Cyan
 Push-Location $RootDir
 try {

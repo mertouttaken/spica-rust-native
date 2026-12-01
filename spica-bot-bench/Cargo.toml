@@ -6,4 +6,4 @@ description = "Async Minecraft 1.21.4 (Protocol 769) Offline-Mode Bot Load & Mob
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-flate2 = "1"
+spica-protocol = { path = "../spica-protocol" }

@@ -4,6 +4,7 @@ members = [
     "spica-native",
     "spica-launcher",
     "spica-bot-bench",
+    "spica-protocol",
 ]
 
 [profile.release]

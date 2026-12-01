@@ -3,7 +3,7 @@
 //! server and measures exact steady-state clientbound entity packet rates & network bandwidth (O7).
 
 mod bot;
-mod protocol;
+use spica_protocol as protocol;
 
 use crate::bot::{run_bot, BenchMetrics};
 use std::io;
