@@ -104,6 +104,20 @@ def check_exit(process, stdin_line, log):
         raise RuntimeError(f"Process failed, inspect {log}")
 
 
+def play_trace(log):
+    counts = {}
+    for line in log.read_text(encoding="utf-8").splitlines():
+        if line.startswith("PROXY_BENCH_PLAY "):
+            for row in line.split()[1:]:
+                packet_id, outside, inside = row.split(":")
+                bucket = counts.setdefault(f"0x{packet_id}", {"outside_bundle": 0, "inside_bundle": 0})
+                bucket["outside_bundle"] += int(outside)
+                bucket["inside_bundle"] += int(inside)
+    if not counts:
+        raise RuntimeError(f"Missing backend Play packet counts in {log}")
+    return counts
+
+
 def bound(sampler, packets, server_mask, server, proxy, proxy_console):
     merges = 0
     if proxy_console:
@@ -169,6 +183,8 @@ def run_arm(args, probe, work, mode, authority):
         if proxied:
             env |= {"SPICA_BENCH_BACKEND_PORT": str(port), "SPICA_BENCH_PROXY_PORT": str(front),
                     "SPICA_BENCH_COALESCE_MS": "100" if mode == "coalesced" else "0"}
+            if args.trace_play:
+                env["SPICA_BENCH_TRACE_PLAY"] = "1"
             command = [str(args.proxy_test), "--exact", "minecraft_proxy::tests::benchmark_proxy", "--ignored", "--nocapture"]
             proxy, proxy_log = start_process(stack, command, work, "proxy", args.server_mask, env)
             proxy_console = Console(proxy, stack.enter_context(proxy_log.open(encoding="utf-8", errors="replace")), False)
@@ -211,7 +227,10 @@ def run_arm(args, probe, work, mode, authority):
         stop(server, console)
         if server.returncode != 0:
             raise RuntimeError(f"Purpur shutdown failed in {work}")
-    return {"mode": mode, "windows": windows, "bots": stats}
+    result = {"mode": mode, "windows": windows, "bots": stats}
+    if proxied and args.trace_play:
+        result["backend_play"] = play_trace(proxy_log)
+    return result
 
 
 def matched_windows(rounds):
@@ -271,6 +290,9 @@ def main():
     parser.add_argument("--rounds", type=int, choices=range(1, 7), default=3)
     parser.add_argument("--seconds", type=int, choices=range(5, 21), default=8)
     parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--trace-play", action="store_true", help="Count backend Play packet IDs for diagnostics")
+    parser.add_argument("--coalescing-only", action="store_true", help="Run one 20-bot coalescing arm before the A/B")
+    parser.add_argument("--require-merges", action="store_true", help="Require real merges in every coalescing arm")
     args = parser.parse_args()
     if os.name != "nt" or not args.server_mask or not args.bot_mask or args.server_mask & args.bot_mask:
         parser.error("Requires Windows and disjoint nonempty CPU masks")
@@ -283,14 +305,16 @@ def main():
         thread = threading.Thread(target=authority.serve_forever, daemon=True)
         thread.start()
         try:
-            for index in range(args.rounds):
+            for index in range(1 if args.coalescing_only else args.rounds):
                 shift = index % len(MODES)
                 arms = []
-                for mode in MODES[shift:] + MODES[:shift]:
+                for mode in ("coalesced",) if args.coalescing_only else MODES[shift:] + MODES[:shift]:
                     print(f"round {index + 1} {mode}", flush=True)
                     work = args.output / f"{index + 1}-{mode}"
                     arm = run_arm(args, probe, work, mode, f"http://127.0.0.1:{authority.server_port}")
                     (work / "result.json").write_text(json.dumps(arm, indent=2), encoding="utf-8")
+                    if args.require_merges and mode == "coalesced" and not any(w["merged"] for w in arm["windows"]):
+                        raise RuntimeError(f"No movement packets were merged in {work}")
                     arms.append(arm)
                 rounds.append(arms)
         finally:
@@ -298,6 +322,11 @@ def main():
             thread.join()
     if fixture != stable_fixture(args.seed):
         raise RuntimeError("Source world fixture changed")
+    if args.coalescing_only:
+        arm = rounds[0][0]
+        print(json.dumps({"merged": sum(w["merged"] for w in arm["windows"]),
+                          "backend_play": arm.get("backend_play", {})}, indent=2), flush=True)
+        return
     result = {"rounds": rounds, "fixture": fixture, "server_mask": args.server_mask, "bot_mask": args.bot_mask,
               **compare(rounds)}
     (args.output / "results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

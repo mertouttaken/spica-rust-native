@@ -3,17 +3,52 @@ use openssl::encrypt::Encrypter;
 use openssl::pkey::PKey;
 use openssl::rsa::Padding;
 use std::io::BufRead;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use wire::{bytes, put_bytes};
 
 const FIXTURE_SECRET: &str = "spica-isolated-purpur-fixture-secret";
 const FIXTURE_NAME: &str = "ProxyFixture";
 const FIXTURE_ID: [u8; 16] = [0x37; 16];
 pub(super) static MERGED: AtomicU64 = AtomicU64::new(0);
+static TRACE_PLAY: AtomicBool = AtomicBool::new(false);
+
+const PLAY_ID_COUNT: usize = 0x83;
+pub(super) struct PlayTrace(Option<[[u64; PLAY_ID_COUNT]; 2]>);
+
+impl Default for PlayTrace {
+    fn default() -> Self {
+        Self(TRACE_PLAY.load(Ordering::Relaxed).then_some([[0; PLAY_ID_COUNT]; 2]))
+    }
+}
+
+impl PlayTrace {
+    pub(super) fn record(&mut self, packet: &[u8], bundled: bool) {
+        let Some(counts) = &mut self.0 else { return };
+        let mut body = packet;
+        if let Ok(id @ 0..=0x82) = number(&mut body) {
+            counts[usize::from(bundled)][id as usize] += 1;
+        }
+    }
+}
+
+impl Drop for PlayTrace {
+    fn drop(&mut self) {
+        use std::fmt::Write;
+        let Some(counts) = &self.0 else { return };
+        let mut row = String::from("PROXY_BENCH_PLAY");
+        for (id, (&outside, &inside)) in counts[0].iter().zip(&counts[1]).enumerate() {
+            if outside != 0 || inside != 0 {
+                write!(row, " {id:02x}:{outside}:{inside}").unwrap();
+            }
+        }
+        println!("{row}");
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "isolated loopback proxy for the three-arm benchmark"]
 async fn benchmark_proxy() {
+    TRACE_PLAY.store(std::env::var_os("SPICA_BENCH_TRACE_PLAY").is_some(), Ordering::Relaxed);
     let port: u16 = std::env::var("SPICA_BENCH_BACKEND_PORT").unwrap().parse().unwrap();
     let listen: u16 = std::env::var("SPICA_BENCH_PROXY_PORT").unwrap().parse().unwrap();
     let delay = std::env::var("SPICA_BENCH_COALESCE_MS").unwrap().parse().unwrap();
@@ -57,18 +92,122 @@ fn relative(x: i16, ground: u8) -> Vec<u8> {
     packet
 }
 
+fn try_merge(old: &[u8], new: &mut [u8]) -> bool {
+    match (movement(old), movement(new)) {
+        (Some(a), Some(b)) => merge_movement(old, a, new, b),
+        _ => false,
+    }
+}
+
 #[test]
 fn only_combines_compatible_movement_and_preserves_quantization() {
     let mut next = relative(12, 1);
-    assert!(merge_movement(&relative(-4, 1), &mut next));
+    assert!(try_merge(&relative(-4, 1), &mut next));
     assert_eq!(next, relative(8, 1));
-    assert!(!merge_movement(&relative(-8, 1), &mut next));
-    assert!(!merge_movement(&relative(1, 0), &mut next));
-    assert!(!merge_movement(&relative(i16::MAX, 1), &mut next));
-    assert!(!merge_movement(&[0x5d, 17, 0xff], &mut next));
-    assert!(!merge_movement(&[0x4d, 17, 0], &mut [0x4d, 18, 1]));
-    assert!(merge_movement(&[0x4d, 17, 0], &mut [0x4d, 17, 1]));
+    assert!(!try_merge(&relative(-8, 1), &mut next));
+    assert!(!try_merge(&relative(1, 0), &mut next));
+    assert!(!try_merge(&relative(i16::MAX, 1), &mut next));
+    assert!(!try_merge(&[0x5d, 17, 0xff], &mut next));
+    assert!(!try_merge(&[0x4d, 17, 0], &mut [0x4d, 18, 1]));
+    assert!(try_merge(&[0x4d, 17, 0], &mut [0x4d, 17, 1]));
     assert_eq!(next, relative(8, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interleaved_movement_waits_for_the_original_deadline() {
+    use tokio::io::{duplex, AsyncWriteExt};
+    use tokio::time::advance;
+
+    let (mut source, inbound) = duplex(1024);
+    let (outbound, target) = duplex(1024);
+    let workers = Arc::new(Semaphore::new(1));
+    let relay_workers = workers.clone();
+    let relay = tokio::spawn(async move {
+        to_client(&mut Reader::new(inbound), &mut Writer::new(outbound), None,
+                  Duration::from_millis(100), &relay_workers).await.unwrap();
+    });
+    let mut reader = Reader::new(target);
+    let mut other_entity = relative(3, 1);
+    other_entity[1] = 18;
+    let frame = |packet: &[u8]| {
+        let mut bytes = vec![packet.len() as u8];
+        bytes.extend_from_slice(packet);
+        bytes
+    };
+    source.write_all(&[1, CONFIG_FINISH]).await.unwrap();
+    assert_eq!(reader.packet(64, None, &workers).await.unwrap().unwrap(), [CONFIG_FINISH]);
+    let started = Instant::now();
+    source.write_all(&frame(&relative(4, 1))).await.unwrap();
+    source.write_all(&frame(&other_entity)).await.unwrap();
+    tokio::task::yield_now().await;
+    advance(Duration::from_millis(50)).await;
+    source.write_all(&frame(&relative(8, 1))).await.unwrap();
+    source.write_all(&[2]).await.unwrap(); // Start a packet but leave its body unread.
+    tokio::task::yield_now().await;
+    advance(Duration::from_millis(49)).await;
+    tokio::select! {
+        biased;
+        packet = reader.packet(64, None, &workers) => panic!("packet before deadline: {packet:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    advance(Duration::from_millis(1)).await;
+    assert_eq!(reader.packet(64, None, &workers).await.unwrap().unwrap(), relative(12, 1));
+    assert!(started.elapsed() <= Duration::from_millis(102));
+    assert_eq!(reader.packet(64, None, &workers).await.unwrap().unwrap(), other_entity);
+    source.write_all(&[0x47, 0]).await.unwrap();
+    assert_eq!(reader.packet(64, None, &workers).await.unwrap().unwrap(), [0x47, 0]);
+    source.shutdown().await.unwrap();
+    relay.await.unwrap();
+}
+
+#[test]
+fn velocity_preserves_body_order_without_breaking_head_coalescing() {
+    let mut window = MovementWindow::default();
+    let position = relative(4, 1);
+    let head = vec![ROTATE_HEAD, 17, 13];
+    let latest = vec![ROTATE_HEAD, 17, 42];
+    let delay = Duration::from_millis(100);
+    assert!(window.push(movement(&position).unwrap(), position.clone(), delay).is_none());
+    assert!(window.push(movement(&head).unwrap(), head, delay).is_none());
+    assert_eq!(entity_barrier(&[SET_ENTITY_MOTION, 17, 0, 0, 0, 0, 0, 0]), Some(17));
+    assert_eq!(window.take_entity(17, false), [None, Some(position)]);
+    assert!(window.push(movement(&latest).unwrap(), latest.clone(), delay).is_none());
+    assert_eq!(window.drain().collect::<Vec<_>>(), [latest]);
+}
+
+#[tokio::test]
+async fn position_sync_teleport_bundles_and_configuration_keep_order() {
+    use tokio::io::duplex;
+
+    let (source, inbound) = duplex(4096);
+    let (outbound, target) = duplex(4096);
+    let workers = Arc::new(Semaphore::new(1));
+    let relay_workers = workers.clone();
+    let relay = tokio::spawn(async move {
+        to_client(&mut Reader::new(inbound), &mut Writer::new(outbound), None,
+                  Duration::from_millis(100), &relay_workers).await.unwrap();
+    });
+    let mut writer = Writer::new(source);
+    let mut reader = Reader::new(target);
+    let relative = relative(4, 1);
+    let mut sync = vec![ENTITY_POSITION_SYNC, 17];
+    sync.extend_from_slice(&[0; 57]);
+    let mut teleport = vec![TELEPORT_ENTITY, 17];
+    teleport.extend_from_slice(&[0; 61]);
+    let packets = [relative.clone(), vec![CONFIG_FINISH], relative.clone(), sync,
+                   relative.clone(), teleport, relative.clone(), vec![BUNDLE_DELIMITER],
+                   relative.clone(), relative.clone(), vec![BUNDLE_DELIMITER],
+                   relative.clone(), vec![PLAY_START_CONFIGURATION], relative];
+    for packet in &packets {
+        writer.queue(packet.clone(), None, &workers).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+    drop(writer);
+    for packet in packets {
+        assert_eq!(reader.packet(128, None, &workers).await.unwrap().unwrap(), packet);
+    }
+    assert!(reader.packet(128, None, &workers).await.unwrap().is_none());
+    relay.await.unwrap();
 }
 
 async fn encrypted_peer(port: u16, workers: &Arc<Semaphore>) -> (Input, Output, [u8; 16]) {

@@ -8,6 +8,7 @@ pub use auth::SECRET_ENV;
 use auth::{valid_username, Auth, Profile};
 use openssl::symm::Mode;
 use spica_protocol::{write_mc_string, write_varint, PROTOCOL_VERSION_1_21_4};
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use tokio::net::{
     tcp::{OwnedReadHalf, OwnedWriteHalf},
     TcpListener, TcpStream,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, Instant};
@@ -23,6 +25,20 @@ use wire::{cipher, invalid, number, string, Reader, Writer, MAX_FRAME};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
 const RELAY_TIMEOUT: Duration = Duration::from_secs(120);
+const PLAY_START_CONFIGURATION: u8 = 0x70;
+const CONFIG_FINISH: u8 = 0x03;
+const BUNDLE_DELIMITER: u8 = 0x00;
+const ENTITY_EVENT: u8 = 0x1f;
+const ENTITY_POSITION_SYNC: u8 = 0x20;
+const MOVE_ENTITY_POS: u8 = 0x2f;
+const MOVE_ENTITY_POS_ROT: u8 = 0x30;
+const MOVE_ENTITY_ROT: u8 = 0x32;
+const ROTATE_HEAD: u8 = 0x4d;
+const SET_ENTITY_DATA: u8 = 0x5d;
+const SET_ENTITY_MOTION: u8 = 0x5f;
+const SOUND_AT_POSITION: u8 = 0x6f;
+const TELEPORT_ENTITY: u8 = 0x77;
+const MAX_MOVEMENT_SLOTS: usize = 4096;
 type Input = Reader<OwnedReadHalf>;
 type Output = Writer<OwnedWriteHalf>;
 
@@ -320,16 +336,25 @@ async fn relay_upstream(
     Ok(())
 }
 
-#[derive(PartialEq, Eq)]
-struct Movement(i32, i32, Option<u8>);
+#[derive(Clone, Copy)]
+struct Movement {
+    kind: u8,
+    entity: i32,
+    ground: Option<u8>,
+    offset: usize,
+}
 
-fn movement(mut body: &[u8]) -> Option<(Movement, usize)> {
-    const MOVE_ENTITY_POS: i32 = 0x2f;
-    const MOVE_ENTITY_POS_ROT: i32 = 0x30;
-    const MOVE_ENTITY_ROT: i32 = 0x32;
-    const ROTATE_HEAD: i32 = 0x4d;
-    let size = body.len();
-    let kind = number(&mut body).ok()?;
+impl Movement {
+    fn key(self) -> (i32, bool) {
+        (self.entity, self.kind == ROTATE_HEAD)
+    }
+}
+
+fn movement(packet: &[u8]) -> Option<Movement> {
+    let (&kind, mut body) = packet.split_first()?;
+    if !matches!(kind, MOVE_ENTITY_POS | MOVE_ENTITY_POS_ROT | MOVE_ENTITY_ROT | ROTATE_HEAD) {
+        return None;
+    }
     let entity = number(&mut body).ok()?;
     let ground = match (kind, body) {
         (ROTATE_HEAD, [_]) => None,
@@ -338,19 +363,17 @@ fn movement(mut body: &[u8]) -> Option<(Movement, usize)> {
         | (MOVE_ENTITY_POS_ROT, [_, _, _, _, _, _, _, _, ground @ 0..=1]) => Some(*ground),
         _ => return None,
     };
-    Some((Movement(kind, entity, ground), size - body.len()))
+    Some(Movement { kind, entity, ground, offset: packet.len() - body.len() })
 }
 
-fn merge_movement(old: &[u8], new: &mut [u8]) -> bool {
-    let (Some((a, previous)), Some((b, current))) = (movement(old), movement(new)) else {
-        return false;
-    };
-    if a != b {
+fn merge_movement(old: &[u8], a: Movement, new: &mut [u8], b: Movement) -> bool {
+    if a.entity != b.entity || a.kind != b.kind || a.ground != b.ground {
         return false;
     }
-    if !matches!(a.0, 0x2f | 0x30) {
+    if !matches!(a.kind, MOVE_ENTITY_POS | MOVE_ENTITY_POS_ROT) {
         return true;
     }
+    let (previous, current) = (a.offset, b.offset);
     let mut combined = [0; 6];
     for offset in [0, 2, 4] {
         let first = i16::from_be_bytes([old[previous + offset], old[previous + offset + 1]]);
@@ -368,28 +391,114 @@ fn merge_movement(old: &[u8], new: &mut [u8]) -> bool {
     true
 }
 
-async fn to_client(
-    backend: &mut Input,
-    client: &mut Output,
+fn entity_barrier(packet: &[u8]) -> Option<i32> {
+    let (&kind, mut body) = packet.split_first()?;
+    match kind {
+        ENTITY_EVENT if body.len() == 5 => Some(i32::from_be_bytes(body[..4].try_into().ok()?)),
+        ENTITY_POSITION_SYNC | TELEPORT_ENTITY | SET_ENTITY_DATA | SET_ENTITY_MOTION => {
+            number(&mut body).ok()
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct MovementWindow {
+    deadline: Option<Instant>,
+    slots: Vec<Option<(Movement, Vec<u8>)>>,
+    indices: HashMap<(i32, bool), usize>,
+    #[cfg(test)]
+    merged: u64,
+}
+
+impl MovementWindow {
+    fn push(&mut self, movement: Movement, mut packet: Vec<u8>, delay: Duration) -> Option<Vec<u8>> {
+        if let Some(&index) = self.indices.get(&movement.key()) {
+            let (old_movement, old) = self.slots[index].take().expect("indexed movement slot");
+            let merged = merge_movement(&old, old_movement, &mut packet, movement);
+            self.slots[index] = Some((movement, packet));
+            if merged {
+                #[cfg(test)]
+                {
+                    self.merged += 1;
+                }
+                return None;
+            }
+            return Some(old);
+        }
+        self.deadline.get_or_insert_with(|| Instant::now() + delay);
+        self.indices.insert(movement.key(), self.slots.len());
+        self.slots.push(Some((movement, packet)));
+        None
+    }
+
+    fn take_entity(&mut self, entity: i32, include_head: bool) -> [Option<Vec<u8>>; 2] {
+        let body = self.indices.remove(&(entity, false));
+        let head = include_head.then(|| self.indices.remove(&(entity, true))).flatten();
+        let mut indices = [body, head];
+        indices.sort_unstable();
+        let packets = indices.map(|i| i.and_then(|i| self.slots[i].take().map(|(_, packet)| packet)));
+        if self.indices.is_empty() {
+            drop(self.drain());
+        }
+        packets
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Vec<u8>> + '_ {
+        self.deadline = None;
+        self.indices.clear();
+        #[cfg(test)]
+        if self.merged != 0 {
+            tests::MERGED.fetch_add(std::mem::take(&mut self.merged), std::sync::atomic::Ordering::Relaxed);
+        }
+        self.slots.drain(..).flatten().map(|(_, packet)| packet)
+    }
+}
+
+async fn queue_movement<W: AsyncWrite + Unpin>(
+    window: &mut MovementWindow,
+    client: &mut Writer<W>,
+    threshold: Option<usize>,
+    workers: &Arc<Semaphore>,
+) -> io::Result<()> {
+    for packet in window.drain() {
+        client.queue(packet, threshold, workers).await?;
+    }
+    Ok(())
+}
+
+async fn to_client<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    backend: &mut Reader<R>,
+    client: &mut Writer<W>,
     threshold: Option<usize>,
     delay: Duration,
     workers: &Arc<Semaphore>,
 ) -> io::Result<()> {
-    let mut pending: Option<(Vec<u8>, Instant)> = None;
+    let mut window = MovementWindow::default();
     let mut bundled = false;
+    let mut play = false;
+    let deadline_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(deadline_timer);
+    #[cfg(test)]
+    let mut trace = tests::PlayTrace::default();
     loop {
         if !backend.complete_plain_frame_buffered() {
             timeout(RELAY_TIMEOUT, client.flush()).await??;
         }
         let next = timeout(RELAY_TIMEOUT, backend.packet(MAX_FRAME, None, workers));
         tokio::pin!(next);
-        let packet = if let Some((_, deadline)) = &pending {
+        let packet = if let Some(deadline) = window.deadline {
+            if deadline_timer.deadline() != deadline {
+                deadline_timer.as_mut().reset(deadline);
+            }
             tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(*deadline) => {
-                    if let Some((packet, _)) = pending.take() {
-                        timeout(RELAY_TIMEOUT, client.packet(packet, threshold, workers)).await??;
-                    }
+                _ = &mut deadline_timer => {
+                    timeout(RELAY_TIMEOUT, async {
+                        queue_movement(&mut window, client, threshold, workers).await?;
+                        client.flush().await
+                    }).await??;
+                    // The pending read may have consumed part of the next frame.
                     next.await??
                 }
                 result = &mut next => result??,
@@ -397,30 +506,48 @@ async fn to_client(
         } else {
             next.await??
         };
-        if let Some(mut packet) = packet {
-            let eligible = !delay.is_zero() && !bundled && movement(&packet).is_some();
-            if let Some((old_packet, deadline)) = pending.take() {
-                if eligible && merge_movement(&old_packet, &mut packet) {
-                    #[cfg(test)]
-                    tests::MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    pending = Some((packet, deadline));
-                    continue;
-                }
-                timeout(RELAY_TIMEOUT, client.queue(old_packet, threshold, workers)).await??;
+        if let Some(packet) = packet {
+            #[cfg(test)]
+            if play {
+                trace.record(&packet, bundled);
             }
-            if eligible {
-                pending = Some((packet, Instant::now() + delay));
-            } else {
-                if packet == [0] {
+            timeout(RELAY_TIMEOUT, async {
+                if play && !delay.is_zero() && !bundled {
+                    if let Some(movement) = movement(&packet) {
+                        if window.slots.len() == MAX_MOVEMENT_SLOTS {
+                            queue_movement(&mut window, client, threshold, workers).await?;
+                        }
+                        if let Some(older) = window.push(movement, packet, delay) {
+                            client.queue(older, threshold, workers).await?;
+                        }
+                        return Ok(());
+                    }
+                    if let Some(entity) = entity_barrier(&packet) {
+                        // Velocity affects body movement and does not read or set head yaw.
+                        let include_head = packet[0] != SET_ENTITY_MOTION;
+                        for older in window.take_entity(entity, include_head).into_iter().flatten() {
+                            client.queue(older, threshold, workers).await?;
+                        }
+                    } else if packet[0] != SOUND_AT_POSITION {
+                        // Preserve ordering at bundles, lifecycle/world changes and unknown packets.
+                        queue_movement(&mut window, client, threshold, workers).await?;
+                    }
+                }
+                if play && packet == [BUNDLE_DELIMITER] {
                     bundled = !bundled;
+                } else if play && packet == [PLAY_START_CONFIGURATION] {
+                    play = false;
+                    bundled = false;
+                } else if !play && packet == [CONFIG_FINISH] {
+                    play = true;
                 }
-                timeout(RELAY_TIMEOUT, client.queue(packet, threshold, workers)).await??;
-            }
+                client.queue(packet, threshold, workers).await
+            }).await??;
         } else {
-            if let Some((packet, _)) = pending.take() {
-                timeout(RELAY_TIMEOUT, client.packet(packet, threshold, workers)).await??;
-            }
-            return client.flush().await;
+            return timeout(RELAY_TIMEOUT, async {
+                queue_movement(&mut window, client, threshold, workers).await?;
+                client.flush().await
+            }).await?;
         }
     }
 }
