@@ -35,7 +35,7 @@ struct Proxy {
 
 pub async fn start(
     config: ProxyConfig,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> io::Result<JoinHandle<()>> {
     config.validate().map_err(io::Error::other)?;
     let secret = std::env::var(SECRET_ENV)
@@ -44,6 +44,10 @@ pub async fn start(
         .await
         .map_err(io::Error::other)??;
     let listener = TcpListener::bind(config.listen).await?;
+    Ok(launch(config, listener, auth, shutdown))
+}
+
+fn launch(config: ProxyConfig, listener: TcpListener, auth: Auth, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
     let limit = Arc::new(Semaphore::new(config.max_connections));
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -54,7 +58,7 @@ pub async fn start(
         logins: Semaphore::new(16),
         workers: Arc::new(Semaphore::new(workers)),
     });
-    Ok(tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut sessions = JoinSet::new();
         loop {
             tokio::select! {
@@ -76,7 +80,7 @@ pub async fn start(
             }
         }
         sessions.shutdown().await;
-    }))
+    })
 }
 
 fn split(stream: TcpStream) -> io::Result<(Input, Output)> {
@@ -397,6 +401,8 @@ async fn to_client(
             let eligible = !delay.is_zero() && !bundled && movement(&packet).is_some();
             if let Some((old_packet, deadline)) = pending.take() {
                 if eligible && merge_movement(&old_packet, &mut packet) {
+                    #[cfg(test)]
+                    tests::MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     pending = Some((packet, deadline));
                     continue;
                 }

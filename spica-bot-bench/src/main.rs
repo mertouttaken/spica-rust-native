@@ -3,6 +3,8 @@
 //! server and measures exact steady-state clientbound entity packet rates & network bandwidth (O7).
 
 mod bot;
+#[cfg(feature = "fixture-encryption")]
+mod fixture_crypto;
 use spica_protocol as protocol;
 
 use crate::bot::{run_bot, BenchMetrics};
@@ -26,6 +28,7 @@ struct CliArgs {
     prefix: String,
     json: bool,
     snapshot_stdin: bool,
+    fixture_encryption: bool,
     help: bool,
     version: bool,
 }
@@ -43,6 +46,7 @@ impl Default for CliArgs {
             prefix: "SpicaBot".to_string(),
             json: false,
             snapshot_stdin: false,
+            fixture_encryption: false,
             help: false,
             version: false,
         }
@@ -125,12 +129,17 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--json" => cfg.json = true,
             "--snapshot-stdin" => cfg.snapshot_stdin = true,
+            #[cfg(feature = "fixture-encryption")]
+            "--fixture-encryption" => cfg.fixture_encryption = true,
             "--help" | "-h" => cfg.help = true,
             "--version" | "-V" => cfg.version = true,
             other => {
                 return Err(format!("Unknown argument: {} (use --help)", other));
             }
         }
+    }
+    if cfg.fixture_encryption && cfg.host != "127.0.0.1" {
+        return Err("--fixture-encryption requires the IPv4 loopback address 127.0.0.1".into());
     }
     Ok(cfg)
 }
@@ -155,6 +164,8 @@ fn print_usage() {
     println!("  --prefix <name>       Bot username prefix, max 11 chars (default: SpicaBot)");
     println!("  --json                Emit machine-readable JSON summary on stdout");
     println!("  --snapshot-stdin      Accept 'snapshot' for counters and 'finish' to end measurement on stdin");
+    #[cfg(feature = "fixture-encryption")]
+    println!("  --fixture-encryption  Use AES/CFB8 with the isolated loopback benchmark fixture");
     println!("  -V, --version         Print version");
     println!("  -h, --help            Show this help");
 }
@@ -263,8 +274,9 @@ async fn main() -> ExitCode {
         let p = args.port;
         let m = Arc::clone(&metrics);
         let rx = stop_rx.clone();
+        let fixture_encryption = args.fixture_encryption;
         handles.push(tokio::spawn(async move {
-            run_bot(h, p, username, m, rx).await;
+            run_bot(h, p, username, m, rx, fixture_encryption).await;
         }));
         if args.stagger_ms > 0 && idx < args.bots {
             tokio::time::sleep(Duration::from_millis(args.stagger_ms)).await;

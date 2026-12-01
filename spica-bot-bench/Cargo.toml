@@ -7,3 +7,8 @@ description = "Async Minecraft 1.21.4 (Protocol 769) Offline-Mode Bot Load & Mob
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 spica-protocol = { path = "../spica-protocol" }
+openssl = { version = "0.10.82", features = ["vendored"], optional = true }
+getrandom = { version = "0.2", optional = true }
+
+[features]
+fixture-encryption = ["dep:openssl", "dep:getrandom"]

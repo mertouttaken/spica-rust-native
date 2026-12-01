@@ -139,6 +139,7 @@ pub async fn run_bot(
     username: String,
     metrics: Arc<BenchMetrics>,
     mut stop_rx: watch::Receiver<bool>,
+    fixture_encryption: bool,
 ) {
     let join_start = Instant::now();
     metrics.attempted.fetch_add(1, Ordering::Relaxed);
@@ -147,6 +148,7 @@ pub async fn run_bot(
         return;
     }
 
+    #[allow(unused_mut)]
     let mut stream = tokio::select! {
         _ = stop_rx.changed() => {
             if *stop_rx.borrow() {
@@ -165,6 +167,10 @@ pub async fn run_bot(
         }
     };
     let _ = stream.set_nodelay(true);
+    #[cfg(feature = "fixture-encryption")]
+    let mut stream = crate::fixture_crypto::FixtureStream::new(stream);
+    #[cfg(not(feature = "fixture-encryption"))]
+    let _ = fixture_encryption;
 
     let mut compression: Option<usize> = None;
 
@@ -242,6 +248,13 @@ pub async fn run_bot(
                     let _ =
                         send_packet(&mut stream, SB_LOGIN_CUSTOM_QUERY_ANSWER, &ans, compression)
                             .await;
+                }
+            }
+            #[cfg(feature = "fixture-encryption")]
+            CB_LOGIN_ENCRYPTION_REQ if fixture_encryption => {
+                if stream.answer_key(&pkt.payload).await.is_err() {
+                    metrics.failed_connect.fetch_add(1, Ordering::Relaxed);
+                    return;
                 }
             }
             CB_LOGIN_ENCRYPTION_REQ | CB_LOGIN_DISCONNECT => {

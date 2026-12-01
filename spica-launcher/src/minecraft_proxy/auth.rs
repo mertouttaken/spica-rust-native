@@ -46,7 +46,7 @@ pub struct Auth {
     http: Client,
     forwarding_secret: PKey<Private>,
     #[cfg(test)]
-    fixture: Option<Profile>,
+    fixtures: std::collections::HashMap<String, Profile>,
 }
 
 impl Auth {
@@ -77,13 +77,13 @@ impl Auth {
             http,
             forwarding_secret,
             #[cfg(test)]
-            fixture: None,
+            fixtures: Default::default(),
         })
     }
 
     #[cfg(test)]
     pub fn with_fixture(mut self, name: &str, id: [u8; 16]) -> Self {
-        self.fixture = Some(Profile {
+        self.fixtures.insert(name.into(), Profile {
             id,
             name: name.into(),
             properties: Vec::new(),
@@ -136,12 +136,8 @@ impl Auth {
         digest.update(&self.public);
         let hash = java_hex(digest.finish());
         #[cfg(test)]
-        if let Some(fixture) = &self.fixture {
-            return if fixture.name == name {
-                Ok(fixture.clone())
-            } else {
-                Err(invalid("Unknown test profile"))
-            };
+        if !self.fixtures.is_empty() {
+            return self.fixtures.get(name).cloned().ok_or_else(|| invalid("Unknown test profile"));
         }
         let mut response = self
             .http

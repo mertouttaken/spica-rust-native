@@ -2,11 +2,52 @@ use super::*;
 use openssl::encrypt::Encrypter;
 use openssl::pkey::PKey;
 use openssl::rsa::Padding;
+use std::io::BufRead;
+use std::sync::atomic::{AtomicU64, Ordering};
 use wire::{bytes, put_bytes};
 
 const FIXTURE_SECRET: &str = "spica-isolated-purpur-fixture-secret";
 const FIXTURE_NAME: &str = "ProxyFixture";
 const FIXTURE_ID: [u8; 16] = [0x37; 16];
+pub(super) static MERGED: AtomicU64 = AtomicU64::new(0);
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "isolated loopback proxy for the three-arm benchmark"]
+async fn benchmark_proxy() {
+    let port: u16 = std::env::var("SPICA_BENCH_BACKEND_PORT").unwrap().parse().unwrap();
+    let listen: u16 = std::env::var("SPICA_BENCH_PROXY_PORT").unwrap().parse().unwrap();
+    let delay = std::env::var("SPICA_BENCH_COALESCE_MS").unwrap().parse().unwrap();
+    let config = ProxyConfig {
+        listen: SocketAddr::from(([127, 0, 0, 1], listen)),
+        backend_port: port,
+        movement_coalesce_ms: delay,
+        ..ProxyConfig::default()
+    };
+    config.validate().unwrap();
+    let listener = TcpListener::bind(config.listen).await.unwrap();
+    let mut auth = Auth::new(FIXTURE_SECRET).unwrap();
+    for index in 1..=20 {
+        let mut id = [0x37; 16];
+        id[6] = 0x47;
+        id[8] = 0xa7;
+        id[15] = index;
+        auth = auth.with_fixture(&format!("ProxyBot{index:03}"), id);
+    }
+    let (stop, watch) = watch::channel(false);
+    let proxy = launch(config, listener, auth, watch);
+    println!("PROXY_BENCH_READY");
+    tokio::task::spawn_blocking(|| {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            match line.as_str() {
+                "snapshot" => println!("PROXY_BENCH_MERGED {}", MERGED.load(Ordering::Relaxed)),
+                "stop" => break,
+                _ => continue,
+            }
+        }
+    }).await.unwrap();
+    stop.send(true).unwrap();
+    proxy.await.unwrap();
+}
 
 fn relative(x: i16, ground: u8) -> Vec<u8> {
     let mut packet = vec![0x2f, 17];
